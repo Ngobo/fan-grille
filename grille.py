@@ -1,15 +1,23 @@
-"""Решётка для вентилятора ARCTIC P14 в отверстие Ø140 мм (ДСП 16 мм).
+"""Решётки в круглое отверстие в ДСП 16 мм.
 
-Запуск:  .venv/bin/python grille.py [A] [B]   (без аргументов — оба варианта)
-  A — «Кольца»: концентрические щели с перемычками в шахматном порядке
-  B — «Вихрь»: изогнутые лучи и два кольца жёсткости
-Результат: <папка варианта>/grille_140_<вариант>.3mf и .stl
+  140 — вытяжка: отверстие Ø140 в боковой стенке, за ним вентилятор ARCTIC P14.
+  60  — приток: два отверстия Ø60 в дверце, изнутри сетка-фильтр
+        и съёмное кольцо, которое её прижимает.
 
-Модель стоит лицевой стороной на z = 0 (так её и печатать), втулка смотрит вверх.
+Запуск:  .venv/bin/python grille.py [A] [B] [ring]   (без аргументов — всё)
+  A    — «Кольца»: концентрические щели с перемычками в шахматном порядке
+  B    — «Вихрь»: изогнутые лучи и кольца жёсткости
+  ring — прижимное кольцо фильтра для решёток 60
+Решётки собираются в обоих размерах:
+  <папка варианта>/grille_<размер>_<вариант>.3mf и .stl
+  filter-ring-60/filter_ring_60.3mf и .stl
+
+Решётка стоит лицевой стороной на z = 0 (так её и печатать), втулка смотрит вверх.
 """
 import ctypes
 import math
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import lib3mf
@@ -17,64 +25,79 @@ import numpy as np
 import trimesh
 from manifold3d import CrossSection, Manifold, Mesh, triangulate
 
-# --- Параметры, мм ---------------------------------------------------------
-HOLE_D = 140.0          # диаметр отверстия в ДСП
+# --- Общие параметры, мм ---------------------------------------------------
+BOARD_T = 16.0          # толщина ДСП
 GLUE_GAP = 0.2          # зазор под клей на сторону
 SLEEVE_WALL = 2.0       # толщина стенки втулки
-SLEEVE_DEPTH = 13.0     # насколько втулка заходит в отверстие (ДСП 16)
-FLANGE_D = 164.0        # наружный диаметр фланца
 FLANGE_T = 3.0          # толщина фланца и решётки
 CHAMFER = 0.6           # фаска на лицевой кромке фланца
-
-HUB_D = 40.0            # центральный диск (мотор P14 — Ø50)
 RIB = 1.6               # толщина рёбер и перемычек
 RIB_CHAMFER = 0.4       # фаска по кромкам щелей с обеих сторон (0 — без фаски)
-
-# Вариант A
-RINGS = 6               # число кольцевых щелей
-BRIDGE_STEP = 30.0      # примерный шаг перемычек по окружности
-
-# Вариант B: зоны между кольцами жёсткости и число лучей в каждой
-SWIRL_RINGS = (34.0, 51.0)      # радиусы осей колец жёсткости
-SWIRL_SPOKES = (18, 27, 36)     # лучей во внутренней, средней и внешней зоне
-SWIRL_DEG = 31.5                # закрутка луча от диска до втулки; знак — направление
-
 SEGMENTS = 360          # гладкость окружностей
+
+
+@dataclass(frozen=True)
+class Size:
+    hole_d: float           # диаметр отверстия в ДСП
+    sleeve_depth: float     # насколько втулка заходит в отверстие
+    flange_d: float         # наружный диаметр фланца
+    hub_d: float            # центральный диск
+    rings: int              # A: число кольцевых щелей
+    bridge_step: float      # A: примерный шаг перемычек по окружности
+    swirl_rings: tuple      # B: радиусы осей колец жёсткости
+    swirl_spokes: tuple     # B: лучей в каждой зоне, от центра наружу
+    swirl_deg: float        # B: закрутка луча от диска до втулки; знак — направление
+
+    @property
+    def r_out(self): return (self.hole_d - 2 * GLUE_GAP) / 2
+
+    @property
+    def r_in(self): return self.r_out - SLEEVE_WALL
+
+    @property
+    def r_fl(self): return self.flange_d / 2
+
+    @property
+    def r_hub(self): return self.hub_d / 2
+
+    # Внешняя щель заходит на 0,4 мм под стенку втулки: если её край совпадёт
+    # со стенкой точно, булевы операции дают касающиеся грани и сетка не watertight.
+    @property
+    def slot_r_max(self): return self.r_in + 0.4
+
+
+SIZES = {
+    # Втулка 13 мм: до рамки вентилятора остаётся 3 мм. Диск Ø40 прячется перед мотором P14 (Ø50).
+    "140": Size(hole_d=140.0, sleeve_depth=13.0, flange_d=164.0, hub_d=40.0,
+                rings=6, bridge_step=30.0,
+                swirl_rings=(34.0, 51.0), swirl_spokes=(18, 27, 36), swirl_deg=31.5),
+    # Мотора за решёткой нет, поэтому диск маленький. Втулка 10 мм оставляет место кольцу фильтра.
+    "60": Size(hole_d=60.0, sleeve_depth=10.0, flange_d=72.0, hub_d=10.0,
+               rings=3, bridge_step=22.0,
+               swirl_rings=(16.0,), swirl_spokes=(10, 16), swirl_deg=31.5),
+}
+
+# --- Прижимное кольцо фильтра (только для 60) -------------------------------
+RING_FIT_GAP = 0.15     # зазор на сторону между кольцом и втулкой решётки: посадка с натягом от печати
+RING_WALL = 1.6         # стенка кольца
+RING_FLANGE_W = 4.0     # насколько фланец кольца выходит за отверстие на внутренней стороне дверцы
+RING_FLANGE_T = 2.0     # толщина фланца кольца
+MESH_ROOM = 0.6         # место под сетку между торцом кольца и решёткой
 # ---------------------------------------------------------------------------
 
-SLEEVE_OD = HOLE_D - 2 * GLUE_GAP
-R_IN = SLEEVE_OD / 2 - SLEEVE_WALL
-R_OUT = SLEEVE_OD / 2
-R_FL = FLANGE_D / 2
-R_HUB = HUB_D / 2
 
-
-# Внешняя щель заходит на SLOT_UNDERCUT под стенку втулки: если её край совпадёт
-# со стенкой точно, булевы операции дают касающиеся грани и сетка не watertight.
-SLOT_UNDERCUT = 0.4
-SLOT_R_MAX = R_IN + SLOT_UNDERCUT
-
-
-def slot_width() -> float:
-    return (SLOT_R_MAX - R_HUB - (RINGS - 1) * RIB) / RINGS
-
-
-def disk() -> Manifold:
+def disk(s: Size) -> Manifold:
     """Сплошной диск фланца с фаской по лицевой кромке."""
-    profile = [(0, 0), (R_FL - CHAMFER, 0), (R_FL, CHAMFER), (R_FL, FLANGE_T), (0, FLANGE_T)]
+    r = s.r_fl
+    profile = [(0, 0), (r - CHAMFER, 0), (r, CHAMFER), (r, FLANGE_T), (0, FLANGE_T)]
     return Manifold.revolve(CrossSection([profile]), circular_segments=SEGMENTS)
 
 
-def sleeve() -> Manifold:
+def sleeve(s: Size) -> Manifold:
     """Втулка; начинается чуть ниже верха решётки, чтобы тела перекрывались, а не касались."""
-    z0, top = FLANGE_T - 0.1, FLANGE_T + SLEEVE_DEPTH
-    profile = [(R_IN, z0), (R_OUT, z0), (R_OUT, top), (R_IN, top)]
+    z0, top = FLANGE_T - 0.1, FLANGE_T + s.sleeve_depth
+    profile = [(s.r_in, z0), (s.r_out, z0), (s.r_out, top), (s.r_in, top)]
     return Manifold.revolve(CrossSection([profile]), circular_segments=SEGMENTS)
-
-
-def plate(openings: CrossSection) -> Manifold:
-    """Фланец и решётка одной пластиной; щели прорезаны насквозь с запасом по z."""
-    return disk() - chamfered_cut(openings)
 
 
 def chamfered_cut(openings: CrossSection) -> Manifold:
@@ -113,16 +136,16 @@ def loft(poly: np.ndarray, layers) -> Manifold:
     return Manifold(mesh)
 
 
-def slots_rings() -> CrossSection:
+def slots_rings(s: Size) -> CrossSection:
     """Кольцевые щели, разрезанные перемычками в шахматном порядке."""
-    w = slot_width()
+    w = (s.slot_r_max - s.r_hub - (s.rings - 1) * RIB) / s.rings
     out = CrossSection()
     prev = np.array([])
-    for i in range(RINGS):
-        r0 = R_HUB + i * (w + RIB)
+    for i in range(s.rings):
+        r0 = s.r_hub + i * (w + RIB)
         r1 = r0 + w
         ring = (CrossSection.circle(r1, SEGMENTS) - CrossSection.circle(r0, SEGMENTS))
-        n = max(3, round(2 * math.pi * (r0 + r1) / 2 / BRIDGE_STEP))
+        n = max(3, round(2 * math.pi * (r0 + r1) / 2 / s.bridge_step))
         angles = stagger(n, prev)
         bar = CrossSection.square((r1 + 2, RIB)).translate((0, -RIB / 2))
         for a in angles:
@@ -147,22 +170,22 @@ def stagger(n: int, prev: np.ndarray) -> np.ndarray:
     return best + np.arange(n) * step
 
 
-def slots_swirl() -> CrossSection:
+def slots_swirl(s: Size) -> CrossSection:
     """Кольцевой проём, из которого вычтены изогнутые лучи и кольца жёсткости."""
-    out = CrossSection.circle(SLOT_R_MAX, SEGMENTS) - CrossSection.circle(R_HUB, SEGMENTS)
-    for r in SWIRL_RINGS:
+    out = CrossSection.circle(s.slot_r_max, SEGMENTS) - CrossSection.circle(s.r_hub, SEGMENTS)
+    for r in s.swirl_rings:
         out = out - (CrossSection.circle(r + RIB / 2, SEGMENTS) - CrossSection.circle(r - RIB / 2, SEGMENTS))
-    bounds = (R_HUB - 1, *SWIRL_RINGS, SLOT_R_MAX + 1)
-    for (ra, rb), n in zip(zip(bounds, bounds[1:]), SWIRL_SPOKES):
+    bounds = (s.r_hub - 1, *s.swirl_rings, s.slot_r_max + 1)
+    for (ra, rb), n in zip(zip(bounds, bounds[1:]), s.swirl_spokes):
         for j in range(n):
-            out = out - spoke(ra, rb, 360.0 * j / n)
+            out = out - spoke(s, ra, rb, 360.0 * j / n)
     return out
 
 
-def spoke(ra: float, rb: float, a0: float) -> CrossSection:
+def spoke(s: Size, ra: float, rb: float, a0: float) -> CrossSection:
     """Луч шириной RIB вдоль спирали от радиуса ra до rb."""
     r = np.linspace(ra, rb, 24)
-    a = np.radians(a0 + SWIRL_DEG * (r - R_HUB) / (R_IN - R_HUB))
+    a = np.radians(a0 + s.swirl_deg * (r - s.r_hub) / (s.r_in - s.r_hub))
     pts = np.stack([r * np.cos(a), r * np.sin(a)], axis=1)
     tang = np.gradient(pts, axis=0)
     norm = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
@@ -176,14 +199,29 @@ STYLES = {"A": slots_rings, "B": slots_swirl}
 FOLDERS = {"A": "A-rings", "B": "B-swirl"}
 
 
-def build(style: str) -> Manifold:
-    return plate(STYLES[style]()) + sleeve()
+def build(style: str, s: Size) -> Manifold:
+    return disk(s) - chamfered_cut(STYLES[style](s)) + sleeve(s)
 
 
-def open_share(style: str) -> float:
+def filter_ring(s: Size) -> Manifold:
+    """Кольцо вставляется изнутри дверцы в втулку решётки и прижимает к ней сетку.
+
+    Печатается фланцем на стол. Сетку вырезать кругом диаметром ~ внутреннего
+    диаметра втулки решётки, она ложится на решётку, кольцо держит её по краю.
+    """
+    r_out = s.r_in - RING_FIT_GAP
+    r_in = r_out - RING_WALL
+    r_fl = s.hole_d / 2 + RING_FLANGE_W
+    length = BOARD_T - MESH_ROOM            # от внутренней стороны дверцы до решётки
+    profile = [(r_in, 0), (r_fl, 0), (r_fl, RING_FLANGE_T), (r_out, RING_FLANGE_T),
+               (r_out, length), (r_in, length)]
+    return Manifold.revolve(CrossSection([profile]), circular_segments=SEGMENTS)
+
+
+def open_share(style: str, s: Size) -> float:
     """Доля открытой площади в проёме втулки."""
-    area = (STYLES[style]() ^ CrossSection.circle(R_IN, SEGMENTS)).area()
-    return area / (math.pi * R_IN ** 2)
+    area = (STYLES[style](s) ^ CrossSection.circle(s.r_in, SEGMENTS)).area()
+    return area / (math.pi * s.r_in ** 2)
 
 
 def to_trimesh(m: Manifold) -> trimesh.Trimesh:
@@ -211,16 +249,24 @@ def export_3mf(mesh: trimesh.Trimesh, path: Path, name: str):
     model.QueryWriter("3mf").WriteToFile(str(path))
 
 
+def save(m: Manifold, folder: Path, name: str, note: str = ""):
+    folder.mkdir(exist_ok=True)
+    mesh = to_trimesh(m)
+    mesh.export(folder / f"{name}.stl")
+    export_3mf(mesh, folder / f"{name}.3mf", name)
+    print(f"{name}: watertight={mesh.is_watertight}  volume={mesh.volume / 1000:.1f} см³  "
+          f"bounds={mesh.extents.round(2)}{note}")
+
+
 def main():
     here = Path(__file__).parent
-    for style in sys.argv[1:] or STYLES:
-        out = here / FOLDERS[style]
-        out.mkdir(exist_ok=True)
-        mesh = to_trimesh(build(style))
-        mesh.export(out / f"grille_140_{style}.stl")
-        export_3mf(mesh, out / f"grille_140_{style}.3mf", f"grille_140_{style}")
-        print(f"{style}: watertight={mesh.is_watertight}  volume={mesh.volume / 1000:.1f} см³  "
-              f"bounds={mesh.extents.round(2)}  open={open_share(style):.0%}")
+    targets = sys.argv[1:] or [*STYLES, "ring"]
+    for style in (t for t in targets if t in STYLES):
+        for size, s in SIZES.items():
+            save(build(style, s), here / FOLDERS[style], f"grille_{size}_{style}",
+                 f"  open={open_share(style, s):.0%}")
+    if "ring" in targets:
+        save(filter_ring(SIZES["60"]), here / "filter-ring-60", "filter_ring_60")
 
 
 if __name__ == "__main__":
